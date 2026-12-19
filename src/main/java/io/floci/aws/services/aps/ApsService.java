@@ -4,6 +4,7 @@ import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.config.TlsCertificateManager;
 import io.floci.aws.core.common.AwsArnUtils;
 import io.floci.aws.core.common.AwsException;
+import io.floci.aws.core.common.JsonDocuments;
 import io.floci.aws.core.common.PaginatedResult;
 import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
@@ -15,9 +16,13 @@ import io.floci.aws.core.storage.AccountAwareStorageBackend.AccountEntry;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.aps.model.AlertManagerDefinition;
 import io.floci.aws.services.aps.model.LabelSetLimit;
+import io.floci.aws.services.aps.model.LoggingConfiguration;
 import io.floci.aws.services.aps.model.PrometheusWorkspace;
+import io.floci.aws.services.aps.model.QueryLoggingConfiguration;
 import io.floci.aws.services.aps.model.RuleGroupsNamespace;
 import io.floci.aws.services.aps.model.WorkspaceConfiguration;
+import io.floci.aws.services.aps.model.WorkspacePolicy;
+import io.floci.aws.services.cloudwatch.logs.CloudWatchLogsService;
 import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -36,6 +41,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -64,6 +70,13 @@ public class ApsService implements TagHandler, StoredResourceArns {
     private static final String WORKSPACE_PREFIX = "workspace/";
     private static final String NAMESPACE_PREFIX = "rulegroupsnamespace/";
     private static final String ACTIVE = "ACTIVE";
+    private static final String CREATION_FAILED = "CREATION_FAILED";
+    private static final String UPDATE_FAILED = "UPDATE_FAILED";
+    /** The revision ID PutResourcePolicy takes for a workspace that has no resource policy yet. */
+    private static final String NO_POLICY = "NO_POLICY";
+    private static final String DELETE_LOGGING = "DeleteLoggingConfiguration";
+    private static final String DELETE_QUERY_LOGGING = "DeleteQueryLoggingConfiguration";
+    private static final String DELETE_POLICY = "DeleteResourcePolicy";
     /** The label names a label set may use (the model's pattern for a LabelSet key). */
     private static final Pattern LABEL_NAME = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
     /** The metric names a {@code __name__} label set may give (the model's documentation of LabelSet). */
@@ -76,6 +89,12 @@ public class ApsService implements TagHandler, StoredResourceArns {
     private final TlsCertificateManager certificates;
     private final StorageBackend<String, AlertManagerDefinition> definitionStorage;
     private final StorageBackend<String, WorkspaceConfiguration> configurationStorage;
+    private final StorageBackend<String, WorkspacePolicy> policyStorage;
+    /** The token of each workspace's last delete of a configuration or policy, so a retry of it answers the same. */
+    private final StorageBackend<String, String> deleteReceipts;
+    private final ApsLoggingStore logging;
+    /** Whether the calling account has the log group of a name in a Region. */
+    private final BiPredicate<String, String> logGroups;
     private final CortexAdminClient cortex;
     private final Supplier<String> flociEndpoint;
     /** The generation of the Cortex last handed everything stored; -1 when the current one is still to be. */
@@ -95,17 +114,29 @@ public class ApsService implements TagHandler, StoredResourceArns {
     @Inject
     public ApsService(StorageFactory storageFactory, RegionResolver regionResolver, EmulatorConfig config,
                       TlsCertificateManager certificates, CortexAdminClient cortex,
-                      ContainerReachableEndpoint flociEndpoint) {
+                      ContainerReachableEndpoint flociEndpoint, ApsLoggingStore logging,
+                      CloudWatchLogsService logsService) {
         this(storageFactory, regionResolver, ApsEndpointFormatter.from(config), certificates, cortex,
-                flociEndpoint::baseUrl);
+                flociEndpoint::baseUrl, logging, logsService::logGroupExists);
     }
 
     /**
      * Reads Floci's endpoint as Cortex reaches it, where alert manager definitions publish to SNS, from
-     * {@code flociEndpoint}.
+     * {@code flociEndpoint}, with logging configurations of its own and no log group in any account.
      */
     ApsService(StorageFactory storageFactory, RegionResolver regionResolver, ApsEndpointFormatter endpoints,
                TlsCertificateManager certificates, CortexAdminClient cortex, Supplier<String> flociEndpoint) {
+        this(storageFactory, regionResolver, endpoints, certificates, cortex, flociEndpoint,
+                new ApsLoggingStore(storageFactory), (name, groupRegion) -> false);
+    }
+
+    /**
+     * As the one above, with the logging configurations in {@code logging} and {@code logGroups} telling whether the
+     * calling account has a log group of a name in a Region.
+     */
+    ApsService(StorageFactory storageFactory, RegionResolver regionResolver, ApsEndpointFormatter endpoints,
+               TlsCertificateManager certificates, CortexAdminClient cortex, Supplier<String> flociEndpoint,
+               ApsLoggingStore logging, BiPredicate<String, String> logGroups) {
         this.storage = storageFactory.create("aps", "aps-workspaces.json",
                 new TypeReference<Map<String, PrometheusWorkspace>>() {});
         this.namespaceStorage = storageFactory.create("aps", "aps-rule-groups-namespaces.json",
@@ -114,6 +145,12 @@ public class ApsService implements TagHandler, StoredResourceArns {
                 new TypeReference<Map<String, AlertManagerDefinition>>() {});
         this.configurationStorage = storageFactory.create("aps", "aps-workspace-configurations.json",
                 new TypeReference<Map<String, WorkspaceConfiguration>>() {});
+        this.policyStorage = storageFactory.create("aps", "aps-resource-policies.json",
+                new TypeReference<Map<String, WorkspacePolicy>>() {});
+        this.deleteReceipts = storageFactory.create("aps", "aps-delete-receipts.json",
+                new TypeReference<Map<String, String>>() {});
+        this.logging = logging;
+        this.logGroups = logGroups;
         this.regionResolver = regionResolver;
         this.endpoints = endpoints;
         this.certificates = certificates;
@@ -241,6 +278,12 @@ public class ApsService implements TagHandler, StoredResourceArns {
         }
         definitionStorage.delete(key(region, workspaceId));
         configurationStorage.delete(key(region, workspaceId));
+        logging.logging().delete(key(region, workspaceId));
+        logging.queryLogging().delete(key(region, workspaceId));
+        policyStorage.delete(key(region, workspaceId));
+        for (String operation : List.of(DELETE_LOGGING, DELETE_QUERY_LOGGING, DELETE_POLICY)) {
+            deleteReceipts.delete(deleteReceiptKey(region, workspaceId, operation));
+        }
         storage.delete(key(region, workspaceId));
         LOG.infov("Deleted AMP workspace: {0} in {1}", workspaceId, region);
         if (!cortex.isStarted()) {
@@ -541,6 +584,247 @@ public class ApsService implements TagHandler, StoredResourceArns {
         }
         if ("__name__".equals(name) && !METRIC_NAME.matcher(value).matches()) {
             throw invalid("The metric name " + value + " must match " + METRIC_NAME.pattern() + ".");
+        }
+    }
+
+    // ── Logging configurations ──
+
+    /**
+     * Has the workspace's ruler and Alertmanager warnings and errors go to {@code logGroupArn}: ACTIVE when the calling
+     * account has the log group, which AWS requires to exist beforehand, and CREATION_FAILED with the reason otherwise.
+     * A retry of the request that created the configuration answers it; any other create of a second one is a
+     * ValidationException, as CreateLoggingConfiguration models no ConflictException (AWS documents neither case).
+     */
+    public synchronized LoggingConfiguration createLoggingConfiguration(String region, String workspaceId,
+                                                                        String logGroupArn, String clientToken) {
+        LoggingConfiguration configuration = new LoggingConfiguration();
+        configuration.setLogGroupArn(logGroupArn);
+        return createConfiguration(logging.logging(), region, workspaceId, configuration, clientToken,
+                "logging configuration");
+    }
+
+    public LoggingConfiguration describeLoggingConfiguration(String region, String workspaceId) {
+        return describeConfiguration(logging.logging(), region, workspaceId, "Logging configuration");
+    }
+
+    /**
+     * Has the workspace's events go to {@code logGroupArn} instead: ACTIVE when the calling account has the log group,
+     * UPDATE_FAILED with the reason otherwise. Events go out only while a configuration is ACTIVE.
+     */
+    public synchronized LoggingConfiguration updateLoggingConfiguration(String region, String workspaceId,
+                                                                        String logGroupArn) {
+        LoggingConfiguration updated = new LoggingConfiguration();
+        updated.setLogGroupArn(logGroupArn);
+        return updateConfiguration(logging.logging(), region,
+                describeLoggingConfiguration(region, workspaceId), updated);
+    }
+
+    /** Deletes the configuration; a retry of a delete that succeeded, by its {@code clientToken}, answers the same. */
+    public synchronized void deleteLoggingConfiguration(String region, String workspaceId, String clientToken) {
+        deleteOnce(region, workspaceId, DELETE_LOGGING, clientToken, () -> {
+            describeLoggingConfiguration(region, workspaceId);
+            logging.logging().delete(key(region, workspaceId));
+            LOG.infov("Deleted the AMP logging configuration of workspace {0}", workspaceId);
+        });
+    }
+
+    // ── Query logging configurations ──
+
+    /**
+     * Has the workspace's queries that process more than {@code qspThreshold} samples go to {@code logGroupArn}, the
+     * one destination the model allows, with the statuses and the second create {@link #createLoggingConfiguration}
+     * gives.
+     */
+    public synchronized QueryLoggingConfiguration createQueryLoggingConfiguration(String region, String workspaceId,
+                                                                                  String logGroupArn,
+                                                                                  long qspThreshold,
+                                                                                  String clientToken) {
+        QueryLoggingConfiguration configuration = new QueryLoggingConfiguration();
+        configuration.setLogGroupArn(logGroupArn);
+        configuration.setQspThreshold(qspThreshold);
+        return createConfiguration(logging.queryLogging(), region, workspaceId, configuration, clientToken,
+                "query logging configuration");
+    }
+
+    public QueryLoggingConfiguration describeQueryLoggingConfiguration(String region, String workspaceId) {
+        return describeConfiguration(logging.queryLogging(), region, workspaceId, "Query logging configuration");
+    }
+
+    /** As {@link #updateLoggingConfiguration}, for the query logging configuration's destination. */
+    public synchronized QueryLoggingConfiguration updateQueryLoggingConfiguration(String region, String workspaceId,
+                                                                                  String logGroupArn,
+                                                                                  long qspThreshold) {
+        QueryLoggingConfiguration updated = new QueryLoggingConfiguration();
+        updated.setLogGroupArn(logGroupArn);
+        updated.setQspThreshold(qspThreshold);
+        return updateConfiguration(logging.queryLogging(), region,
+                describeQueryLoggingConfiguration(region, workspaceId), updated);
+    }
+
+    /** As {@link #deleteLoggingConfiguration}, for the query logging configuration. */
+    public synchronized void deleteQueryLoggingConfiguration(String region, String workspaceId, String clientToken) {
+        deleteOnce(region, workspaceId, DELETE_QUERY_LOGGING, clientToken, () -> {
+            describeQueryLoggingConfiguration(region, workspaceId);
+            logging.queryLogging().delete(key(region, workspaceId));
+            LOG.infov("Deleted the AMP query logging configuration of workspace {0}", workspaceId);
+        });
+    }
+
+    private <T extends LoggingConfiguration> T createConfiguration(StorageBackend<String, T> store, String region,
+                                                                   String workspaceId, T configuration,
+                                                                   String clientToken, String kind) {
+        describeWorkspace(region, workspaceId);
+        String key = key(region, workspaceId);
+        Optional<T> existing = store.get(key);
+        if (existing.isPresent()) {
+            if (clientToken != null && clientToken.equals(existing.get().getClientToken())) {
+                return existing.get();
+            }
+            throw ApsRequestShapes.validation("A " + kind + " already exists for workspace " + workspaceId + ".",
+                    "OTHER");
+        }
+        configuration.setWorkspaceId(workspaceId);
+        configuration.setClientToken(clientToken);
+        settle(configuration, CREATION_FAILED);
+        Instant now = Instant.now();
+        configuration.setCreatedAt(now);
+        configuration.setModifiedAt(now);
+        store.put(key, configuration);
+        LOG.infov("Created the AMP {0} of workspace {1}", kind, workspaceId);
+        return configuration;
+    }
+
+    private <T extends LoggingConfiguration> T describeConfiguration(StorageBackend<String, T> store, String region,
+                                                                     String workspaceId, String kind) {
+        describeWorkspace(region, workspaceId);
+        return store.get(key(region, workspaceId))
+                .orElseThrow(() -> new AwsException("ResourceNotFoundException",
+                        kind + " not found in workspace " + workspaceId, 404));
+    }
+
+    /**
+     * Stores {@code updated}, the new destination of {@code current}, settled, in one write: the stored configuration
+     * is never changed, so {@link CortexLogShipper}, which reads it without this service's lock, never sends to a
+     * destination still being checked.
+     */
+    private <T extends LoggingConfiguration> T updateConfiguration(StorageBackend<String, T> store, String region,
+                                                                   T current, T updated) {
+        updated.setWorkspaceId(current.getWorkspaceId());
+        updated.setClientToken(current.getClientToken());
+        updated.setCreatedAt(current.getCreatedAt());
+        settle(updated, UPDATE_FAILED);
+        updated.setModifiedAt(Instant.now());
+        store.put(key(region, current.getWorkspaceId()), updated);
+        return updated;
+    }
+
+    /**
+     * ACTIVE when the calling account has the log group the configuration names, {@code failed} with the reason
+     * otherwise. A log group of another account, or of a Region outside the ARN's partition, is not one the account
+     * has.
+     */
+    private void settle(LoggingConfiguration configuration, String failed) {
+        AwsArnUtils.Arn arn = AwsArnUtils.parse(configuration.getLogGroupArn());
+        String name = logGroupName(arn);
+        boolean exists = arn.partition().equals(regionResolver.partitionForRegion(arn.region()))
+                && arn.accountId().equals(regionResolver.getAccountId())
+                && logGroups.test(name, arn.region());
+        configuration.setStatus(exists ? ACTIVE : failed);
+        configuration.setStatusReason(exists ? null : CloudWatchLogsService.missingLogGroupReason(name));
+    }
+
+    /** The log group name of a log group ARN of the model's pattern, {@code ...:log-group:<name>:*}. */
+    static String logGroupName(AwsArnUtils.Arn arn) {
+        String resource = arn.resource();
+        return resource.substring("log-group:".length(), resource.length() - ":*".length());
+    }
+
+    /**
+     * Runs {@code delete}, the workspace's {@code operation}, unless {@code clientToken} is the token of its last one:
+     * a retry of a delete that succeeded answers as the delete did, rather than with what is no longer there. The
+     * token is kept until the workspace's next {@code operation}, or the workspace, is deleted.
+     */
+    private void deleteOnce(String region, String workspaceId, String operation, String clientToken,
+                            Runnable delete) {
+        String receipt = deleteReceiptKey(region, workspaceId, operation);
+        if (clientToken != null && clientToken.equals(deleteReceipts.get(receipt).orElse(null))) {
+            return;
+        }
+        delete.run();
+        if (clientToken != null) {
+            deleteReceipts.put(receipt, clientToken);
+        }
+    }
+
+    private static String deleteReceiptKey(String region, String workspaceId, String operation) {
+        return key(region, workspaceId) + "::" + operation;
+    }
+
+    // ── Resource policy ──
+
+    /**
+     * Attaches {@code policyDocument}, a JSON object, to the workspace under a new revision. A retry of the put that
+     * made the current revision, by its {@code clientToken}, answers that revision; the token reused with another
+     * document is a ConflictException. A {@code revisionId} that is not the current one's, or {@code NO_POLICY} when
+     * the workspace has one, is a ConflictException; without one, the policy is replaced whatever its revision. The
+     * policy is stored as given.
+     */
+    public synchronized WorkspacePolicy putResourcePolicy(String region, String workspaceId, String policyDocument,
+                                                          String revisionId, String clientToken) {
+        describeWorkspace(region, workspaceId);
+        if (!JsonDocuments.isObject(policyDocument)) {
+            throw ApsRequestShapes.validation("The policy document must be a JSON object.", "FIELD_VALIDATION_FAILED");
+        }
+        String key = key(region, workspaceId);
+        Optional<WorkspacePolicy> current = policyStorage.get(key);
+        if (clientToken != null && current.isPresent() && clientToken.equals(current.get().getClientToken())) {
+            if (!policyDocument.equals(current.get().getPolicyDocument())) {
+                throw new AwsException("ConflictException",
+                        "clientToken has already been used with a different policy document.", 409);
+            }
+            return current.get();
+        }
+        if (revisionId != null) {
+            requireRevision(workspaceId, current.map(WorkspacePolicy::getRevisionId).orElse(NO_POLICY), revisionId);
+        }
+        WorkspacePolicy policy = new WorkspacePolicy();
+        policy.setWorkspaceId(workspaceId);
+        policy.setPolicyDocument(policyDocument);
+        policy.setRevisionId(UUID.randomUUID().toString());
+        policy.setStatus(ACTIVE);
+        policy.setClientToken(clientToken);
+        policyStorage.put(key, policy);
+        LOG.infov("Put the AMP resource policy of workspace {0}", workspaceId);
+        return policy;
+    }
+
+    public WorkspacePolicy describeResourcePolicy(String region, String workspaceId) {
+        describeWorkspace(region, workspaceId);
+        return policyStorage.get(key(region, workspaceId))
+                .orElseThrow(() -> new AwsException("ResourceNotFoundException",
+                        "Resource policy not found for workspace " + workspaceId, 404));
+    }
+
+    /**
+     * Deletes the workspace's resource policy; a {@code revisionId} other than the current one's is a conflict. A retry
+     * of a delete that succeeded, by its {@code clientToken}, answers the same.
+     */
+    public synchronized void deleteResourcePolicy(String region, String workspaceId, String revisionId,
+                                                  String clientToken) {
+        deleteOnce(region, workspaceId, DELETE_POLICY, clientToken, () -> {
+            WorkspacePolicy policy = describeResourcePolicy(region, workspaceId);
+            if (revisionId != null) {
+                requireRevision(workspaceId, policy.getRevisionId(), revisionId);
+            }
+            policyStorage.delete(key(region, workspaceId));
+            LOG.infov("Deleted the AMP resource policy of workspace {0}", workspaceId);
+        });
+    }
+
+    private static void requireRevision(String workspaceId, String current, String given) {
+        if (!current.equals(given)) {
+            throw new AwsException("ConflictException", "The revision ID " + given
+                    + " is not the current revision of the resource policy of workspace " + workspaceId + ".", 409);
         }
     }
 
@@ -1038,6 +1322,13 @@ public class ApsService implements TagHandler, StoredResourceArns {
 
     private static String keyPrefix(String region) {
         return region + "::";
+    }
+
+    /** Whether {@code key} is a key {@link #key} gives workspace {@code workspaceId}, in any Region. */
+    static boolean isWorkspaceKey(String key, String workspaceId) {
+        // Request regions cannot contain ':', so the workspace ID is all that follows the first "::".
+        int separator = key.indexOf("::");
+        return separator >= 0 && key.substring(separator + 2).equals(workspaceId);
     }
 
     private static String workspaceRequestKey(String region, String clientToken) {
