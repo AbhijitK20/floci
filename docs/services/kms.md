@@ -312,10 +312,15 @@ An identifier names an alias only when it is an alias name, `alias/ExampleAlias`
 ## Resource tags
 
 Floci pages [`ListResourceTags`](https://docs.aws.amazon.com/kms/latest/APIReference/API_ListResourceTags.html)
-in tag key order. The request model accepts a `Limit` from 1 to 1000. Floci uses the documented
-page size of 50 by default and caps larger requests at 50. When `Truncated` is true, pass
-`NextMarker` as `Marker` with the same key ID or its ARN. The next page starts after the last
-tag key returned, even if that tag has since been removed.
+in tag key order. The AWS reference gives conflicting ranges for `Limit`: the parameter description
+says 1 to 50 with a default of 50, while its Valid Range is 1 to 1,000, and the public Smithy model
+carries both (the member documents 1 to 50 and points to `LimitType`, which allows 1 to 1,000).
+AWS has confirmed receipt of a report on the conflict but has not yet said whether KMS accepts
+51 to 1,000, whether a separate page cap applies if it does, or which error it returns otherwise.
+Floci follows the model's 1 to 1,000 range for the request, uses the documented page size of 50 by
+default, and caps larger requests at 50 tags per page. When `Truncated` is true, pass `NextMarker`
+as `Marker` with the same key ID or its ARN. The next page starts after the last tag key returned,
+even if that tag has since been removed.
 
 ## Key last usage
 
